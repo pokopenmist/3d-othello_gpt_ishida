@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <title>3Dオセロ</title>
+  <style>
+    body {
+      margin: 0;
+      background: #111;
+      color: #eee;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      overflow: hidden;
+    }
+    #info {
+      position: fixed;
+      top: 10px;
+      left: 10px;
+      z-index: 10;
+      background: rgba(0, 0, 0, 0.55);
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    #message {
+      margin-top: 4px;
+      font-size: 12px;
+      color: #ffd27f;
+      min-height: 1.2em;
+    }
+  </style>
+</head>
+<body>
+  <div id="info">
+    <div>ターン: <span id="turnLabel">黒</span></div>
+    <div>黒: <span id="blackCount">2</span> / 白: <span id="whiteCount">2</span></div>
+    <div id="message"></div>
+  </div>
+
+  <script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
+  <script src="https://unpkg.com/three@0.160.0/examples/js/controls/OrbitControls.js"></script>
+  <script>
+    const BOARD_SIZE = 8;
+    const PLAYER_BLACK = 1;
+    const PLAYER_WHITE = -1;
+
+    let scene, camera, renderer, controls;
+    let raycaster, mouse;
+    let boardGroup;
+    let squareMeshes = [];
+    let discMeshes = [];
+    let boardState = [];
+    let currentPlayer = PLAYER_BLACK;
+
+    const turnLabel = document.getElementById("turnLabel");
+    const blackCountLabel = document.getElementById("blackCount");
+    const whiteCountLabel = document.getElementById("whiteCount");
+    const messageLabel = document.getElementById("message");
+
+    init();
+    animate();
+
+    function init() {
+      scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x111111);
+
+      const aspect = window.innerWidth / window.innerHeight;
+      camera = new THREE.PerspectiveCamera(45, aspect, 0.1, 1000);
+      camera.position.set(10, 15, 20);
+      camera.lookAt(0, 0, 0);
+
+      renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setPixelRatio(window.devicePixelRatio || 1);
+      document.body.appendChild(renderer.domElement);
+
+      controls = new THREE.OrbitControls(camera, renderer.domElement);
+      controls.target.set(0, 0, 0);
+      controls.enableDamping = true;
+      controls.dampingFactor = 0.08;
+      controls.minDistance = 10;
+      controls.maxDistance = 40;
+      controls.maxPolarAngle = Math.PI / 2.1;
+
+      const ambient = new THREE.AmbientLight(0xffffff, 0.4);
+      scene.add(ambient);
+
+      const dirLight1 = new THREE.DirectionalLight(0xffffff, 0.9);
+      dirLight1.position.set(10, 20, 10);
+      scene.add(dirLight1);
+
+      const dirLight2 = new THREE.DirectionalLight(0xffffff, 0.4);
+      dirLight2.position.set(-10, 10, -10);
+      scene.add(dirLight2);
+
+      const groundGeom = new THREE.PlaneGeometry(50, 50);
+      const groundMat = new THREE.MeshPhongMaterial({ color: 0x222222 });
+      const ground = new THREE.Mesh(groundGeom, groundMat);
+      ground.rotation.x = -Math.PI / 2;
+      ground.position.y = -0.11;
+      scene.add(ground);
+
+      boardGroup = new THREE.Group();
+      scene.add(boardGroup);
+
+      createBoard();
+      initBoardState();
+      updateCounts();
+      updateTurnLabel();
+      setMessage("黒からスタート");
+
+      raycaster = new THREE.Raycaster();
+      mouse = new THREE.Vector2();
+
+      window.addEventListener("resize", onWindowResize, false);
+      renderer.domElement.addEventListener("click", onClick, false);
+    }
+
+    function createBoard() {
+      const boardOffset = BOARD_SIZE / 2;
+
+      for (let x = 0; x < BOARD_SIZE; x++) {
+        squareMeshes[x] = [];
+        discMeshes[x] = [];
+        for (let y = 0; y < BOARD_SIZE; y++) {
+          const squareGeom = new THREE.BoxGeometry(1, 0.2, 1);
+          const isEven = (x + y) % 2 === 0;
+          const color = isEven ? 0x0a7f3f : 0x0c9f4f;
+          const squareMat = new THREE.MeshPhongMaterial({ color });
+
+          const square = new THREE.Mesh(squareGeom, squareMat);
+          square.position.set(
+            x - boardOffset + 0.5,
+            0,
+            y - boardOffset + 0.5
+          );
+          square.userData = { x, y, type: "square" };
+          boardGroup.add(square);
+
+          squareMeshes[x][y] = square;
+          discMeshes[x][y] = null;
+        }
+      }
+
+      const frameGeom = new THREE.BoxGeometry(BOARD_SIZE + 1, 0.4, BOARD_SIZE + 1);
+      const frameMat = new THREE.MeshPhongMaterial({ color: 0x333333 });
+      const frame = new THREE.Mesh(frameGeom, frameMat);
+      frame.position.set(0, -0.15, 0);
+      boardGroup.add(frame);
+    }
+
+    function initBoardState() {
+      for (let x = 0; x < BOARD_SIZE; x++) {
+        boardState[x] = [];
+        for (let y = 0; y < BOARD_SIZE; y++) {
+          boardState[x][y] = 0;
+        }
+      }
+
+      const mid = BOARD_SIZE / 2;
+      placeInitialDisc(mid - 1, mid - 1, PLAYER_WHITE);
+      placeInitialDisc(mid, mid, PLAYER_WHITE);
+      placeInitialDisc(mid - 1, mid, PLAYER_BLACK);
+      placeInitialDisc(mid, mid - 1, PLAYER_BLACK);
+    }
+
+    function placeInitialDisc(x, y, player) {
+      boardState[x][y] = player;
+      const disc = createDiscMesh(player);
+      const squarePos = squareMeshes[x][y].position;
+      disc.position.set(squarePos.x, squarePos.y + 0.2, squarePos.z);
+      discMeshes[x][y] = disc;
+      boardGroup.add(disc);
+    }
+
+    function createDiscMesh(player) {
+      const discGeom = new THREE.CylinderGeometry(0.4, 0.4, 0.1, 32);
+      const color = player === PLAYER_BLACK ? 0x111111 : 0xeeeeee;
+      const discMat = new THREE.MeshPhongMaterial({ color });
+      const disc = new THREE.Mesh(discGeom, discMat);
+      disc.rotation.x = Math.PI / 2;
+      disc.userData = { type: "disc", player };
+      return disc;
+    }
+
+    function onWindowResize() {
+      const aspect = window.innerWidth / window.innerHeight;
+      camera.aspect = aspect;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+
+    function onClick(event) {
+      const rect = renderer.domElement.getBoundingClientRect();
+      const x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+      const y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+
+      mouse.set(x, y);
+      raycaster.setFromCamera(mouse, camera);
+
+      const squaresFlat = [];
+      for (let i = 0; i < BOARD_SIZE; i++) {
+        for (let j = 0; j < BOARD_SIZE; j++) {
+          squaresFlat.push(squareMeshes[i][j]);
+        }
+      }
+
+      const intersects = raycaster.intersectObjects(squaresFlat, false);
+      if (intersects.length === 0) {
+        return;
+      }
+
+      const square = intersects[0].object;
+      const { x: bx, y: by } = square.userData;
+      handleMove(bx, by);
+    }
+
+    function handleMove(x, y) {
+      if (boardState[x][y] !== 0) {
+        setMessage("そこにはすでに石があります。");
+        return;
+      }
+
+      const flips = getFlipsForMove(boardState, x, y, currentPlayer);
+      if (flips.length === 0) {
+        setMessage("そこには置けません。");
+        return;
+      }
+
+      boardState[x][y] = currentPlayer;
+      const disc = createDiscMesh(currentPlayer);
+      const squarePos = squareMeshes[x][y].position;
+      disc.position.set(squarePos.x, squarePos.y + 0.2, squarePos.z);
+      discMeshes[x][y] = disc;
+      boardGroup.add(disc);
+
+      for (const [fx, fy] of flips) {
+        boardState[fx][fy] *= -1;
+        updateDiscColor(fx, fy);
+      }
+
+      updateCounts();
+
+      currentPlayer *= -1;
+      updateTurnLabel();
+
+      const canCurrentMove = hasAnyValidMove(boardState, currentPlayer);
+      const canOtherMove = hasAnyValidMove(boardState, currentPlayer * -1);
+
+      if (!canCurrentMove && !canOtherMove) {
+        endGame();
+        return;
+      }
+
+      if (!canCurrentMove && canOtherMove) {
+        setMessage(
+          (currentPlayer === PLAYER_BLACK ? "黒" : "白") +
+            "は打てる場所がないためパスします。"
+        );
+        currentPlayer *= -1;
+        updateTurnLabel();
+      } else {
+        setMessage("");
+      }
+    }
+
+    function updateDiscColor(x, y) {
+      const player = boardState[x][y];
+      const disc = discMeshes[x][y];
+      if (!disc) return;
+      const color = player === PLAYER_BLACK ? 0x111111 : 0xeeeeee;
+      disc.material.color.setHex(color);
+      disc.userData.player = player;
+    }
+
+    const DIRECTIONS = [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+      [1, 1],
+      [-1, -1],
+      [1, -1],
+      [-1, 1],
+    ];
+
+    function getFlipsForMove(state, x, y, player) {
+      const flips = [];
+
+      for (const [dx, dy] of DIRECTIONS) {
+        const lineFlips = [];
+        let cx = x + dx;
+        let cy = y + dy;
+        let hasOpponent = false;
+
+        while (cx >= 0 && cx < BOARD_SIZE && cy >= 0 && cy < BOARD_SIZE) {
+          const cell = state[cx][cy];
+          if (cell === 0) {
+            lineFlips.length = 0;
+            break;
+          }
+          if (cell === -player) {
+            hasOpponent = true;
+            lineFlips.push([cx, cy]);
+            cx += dx;
+            cy += dy;
+            continue;
+          }
+          if (cell === player) {
+            if (hasOpponent) {
+              flips.push(...lineFlips);
+            }
+            break;
+          }
+        }
+      }
+
+      return flips;
+    }
+
+    function hasAnyValidMove(state, player) {
+      for (let x = 0; x < BOARD_SIZE; x++) {
+        for (let y = 0; y < BOARD_SIZE; y++) {
+          if (state[x][y] !== 0) continue;
+          const flips = getFlipsForMove(state, x, y, player);
+          if (flips.length > 0) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    function updateCounts() {
+      let black = 0;
+      let white = 0;
+      for (let x = 0; x < BOARD_SIZE; x++) {
+        for (let y = 0; y < BOARD_SIZE; y++) {
+          if (boardState[x][y] === PLAYER_BLACK) black++;
+          else if (boardState[x][y] === PLAYER_WHITE) white++;
+        }
+      }
+      blackCountLabel.textContent = black;
+      whiteCountLabel.textContent = white;
+    }
+
+    function updateTurnLabel() {
+      turnLabel.textContent = currentPlayer === PLAYER_BLACK ? "黒" : "白";
+    }
+
+    function setMessage(text) {
+      messageLabel.textContent = text || "";
+    }
+
+    function endGame() {
+      let black = 0;
+      let white = 0;
+      for (let x = 0; x < BOARD_SIZE; x++) {
+        for (let y = 0; y < BOARD_SIZE; y++) {
+          if (boardState[x][y] === PLAYER_BLACK) black++;
+          else if (boardState[x][y] === PLAYER_WHITE) white++;
+        }
+      }
+
+      let result = "";
+      if (black > white) result = "黒の勝ち！";
+      else if (white > black) result = "白の勝ち！";
+      else result = "引き分け！";
+
+      setMessage(`ゲーム終了：${result}（黒 ${black} - 白 ${white}）`);
+    }
+
+    function animate() {
+      requestAnimationFrame(animate);
+      controls.update();
+      renderer.render(scene, camera);
+    }
+  </script>
+</body>
+</html>
